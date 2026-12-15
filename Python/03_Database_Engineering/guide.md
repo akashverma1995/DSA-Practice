@@ -1,102 +1,119 @@
-# Module 3 — Database Engineering
+# Module 3 — Database Engineering (Deep Dive)
 
 > **Topics:** SQL Connections, Connection Pooling, Transactions, Rollback, Batch Processing, Checkpointing, Cursors, Idempotency, Recovery.
 
 ---
 
-## Concept 1: SQL Connections & Connection Pooling
+## 1. SQL Connections & Connection Pooling
 
 ### 1. What
-A **Connection Pool** pre-creates and reuses a bounded set of database TCP connections instead of opening/closing a new connection per request.
+A **Connection Pool** maintains a warm cache of open TCP/TLS database connections shared across application threads/tasks.
 
 ### 2. Why
-Opening a Postgres/MySQL connection involves TCP + TLS handshake + authentication + server process/thread spawn (~20–100ms). Under 1,000 RPS, opening connections per request crashes the DB (`max_connections` exhausted).
+Creating a Postgres connection costs ~20–100ms (TCP + TLS + auth + backend process fork) and ~10 MB RAM on the DB server. At 500 RPS without pooling, the DB spends 100% CPU on handshakes and hits `FATAL: remaining connection slots are reserved`.
 
 ### 3. Analogy
-A **fleet of delivery trucks (pool)** parked at the warehouse: drivers borrow a truck, make a delivery, and return it to the pool—rather than manufacturing a new truck for every package.
+A **fleet of taxis** parked outside a hotel: guests hop into an idle taxi and drop it off for the next guest, rather than assembling a new car from scratch for every trip.
 
 ### 4. Internal Working
 ```mermaid
 flowchart LR
-    App["App Workers"] -->|"acquire()"| Pool["Connection Pool (size=10, max_overflow=5)"]
-    Pool -->|"Checkout idle conn"| DB[("Database")]
-    DB -->|"Return conn on context exit"| Pool
+    W1["Worker 1"] -->|"checkout"| Pool["Pool (pool_size=10, max_overflow=5)"]
+    W2["Worker 2"] -->|"checkout"| Pool
+    Pool -->|"pool_pre_ping (SELECT 1)"| DB[("PostgreSQL / MySQL")]
 ```
+Key SQLAlchemy / Psycopg Pool Parameters:
+- `pool_size`: Steady-state open connections.
+- `max_overflow`: Extra burst connections allowed temporarily.
+- `pool_timeout`: Seconds to wait before raising `TimeoutError` if pool is full.
+- `pool_pre_ping=True`: Runs lightweight `SELECT 1` before checkout to discard stale/dropped connections.
+- `pool_recycle=1800`: Reconnects connections older than 30 mins (avoids firewall/NAT idle drops).
 
-### 5. Coding
+### 5. Failure Scenarios
+- **Connection Leak:** Opening a connection without `with` / `try...finally: conn.close()` permanently removes it from the pool until the app hangs.
+- **Over-sized Pools:** 20 app pods $\times$ `pool_size=25` = 500 connections, overwhelming Postgres! Use **PgBouncer** in transaction pooling mode.
+
+---
+
+## 2. Transactions, Isolation Levels & Rollback
+
+### 1. What
+A **Transaction** wraps multiple SQL operations into an atomic **ACID** unit (`BEGIN` $\to$ `COMMIT` or `ROLLBACK`).
+
+### 2. Why
+Ensures **Atomicity** (debit + credit both happen or neither happens) and **Isolation** (concurrent transactions don't corrupt each other's reads).
+
+### 3. Internal Working (Isolation Levels)
+| Level | Dirty Read | Non-Repeatable Read | Phantom Read | Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **READ COMMITTED** (Postgres default) | No | Possible | Possible | Standard CRUD |
+| **REPEATABLE READ** (MySQL default) | No | No | Prevented in PG | Financial reports |
+| **SERIALIZABLE** | No | No | No | Strict inventory / ledger |
+
+### 4. Coding (Safe Transaction Context Manager + Row Locking)
 ```python
 import sqlite3
 from contextlib import contextmanager
 
 @contextmanager
-def transaction(conn: sqlite3.Connection):
+def atomic_tx(conn: sqlite3.Connection):
     try:
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+
+# In Postgres, prevent race conditions on balance updates with:
+# SELECT balance FROM accounts WHERE id = %s FOR UPDATE;
 ```
-
-### 6. Failure Scenarios
-- **Connection Leak:** Forgetting `conn.close()` or not using `with` blocks exhausts the pool, hanging all requests.
-- **Stale Connections:** DB restarts or firewall drops idle TCP connections (`pool_pre_ping=True` in SQLAlchemy solves this).
-
----
-
-## Concept 2: Transactions, Rollback, Cursors & Batch Processing
-
-### 1. What
-- **Transaction (ACID):** Groups multiple SQL statements so **all succeed (`COMMIT`)** or **none apply (`ROLLBACK`)**.
-- **Batch Processing + Server-Side Cursors:** Reading/writing millions of rows in chunks (`batch_size=1000`) instead of `fetchall()` into RAM.
-
-### 2. Why
-Prevents partial updates (e.g., debiting Account A without crediting Account B) and prevents OOM crashes during ETL jobs.
-
-### 3. Analogy
-- **Transaction:** Buying a house—money and keys only exchange if *both* signatures succeed.
-- **Batching:** Moving 10,000 books in boxes of 50 instead of trying to carry all 10,000 at once.
-
-### 4. Internal Working
-Databases use a **Write-Ahead Log (WAL)** and **MVCC** (Multi-Version Concurrency Control). Uncommitted changes are isolated until `COMMIT`; on `ROLLBACK` or crash, undo/redo logs restore consistency.
 
 ### 5. Failure Scenarios
-- **`SELECT *` + `fetchall()` on 10M rows:** Crashes Python worker with `MemoryError`.
-- **Huge Single Transaction:** Updating 5M rows in one transaction locks tables and bloats WAL logs. Always commit in batches!
+- **Read-Modify-Write Race (Lost Update):** Two requests read `balance=100`, both subtract `30`, both write `70` instead of `40`. Fix: use `UPDATE accounts SET balance = balance - 30 WHERE id = 1 AND balance >= 30` or `SELECT ... FOR UPDATE`.
+- **Deadlocks:** TX1 locks row A then wants row B; TX2 locks row B then wants row A. Fix: always lock rows in **sorted ID order** and retry on deadlock (`SerializationFailure`).
 
 ---
 
-## Concept 3: Checkpointing, Idempotency & Crash Recovery
+## 3. Batch Processing, Cursors & Keyset Pagination
 
 ### 1. What
-- **Idempotency:** Executing the same operation multiple times produces the **exact same state** as executing it once (via `idempotency_key` / `UPSERT` `ON CONFLICT DO NOTHING/UPDATE`).
-- **Checkpointing:** Persisting the last successfully processed `offset` / `cursor_id` so a crashed job resumes from the checkpoint instead of row 0.
+Processing large datasets in bounded chunks (`1,000` rows at a time) using **server-side cursors** or **keyset pagination** (`WHERE id > last_id LIMIT 1000`).
 
 ### 2. Why
-Networks fail, pods restart, and jobs get retried. Without idempotency + checkpointing, retries cause duplicate charges or 10-hour restarts.
+- `cursor.fetchall()` on 10M rows loads gigabytes into Python RAM $\to$ `OOMKilled`.
+- `OFFSET 1000000 LIMIT 1000` forces the DB to scan and discard 1,000,000 rows ($O(N)$ per page $\to$ $O(N^2)$ total!). **Keyset pagination** (`id > last_id`) uses the B-Tree index in $O(\log N)$!
 
 ### 3. Analogy
-- **Checkpointing:** Video game save points—if you lose a life, you restart from the last checkpoint, not Level 1.
-- **Idempotency:** An elevator button—pressing it 5 times still calls the elevator once.
+To resume reading a 1,000-page book, you use a **bookmark (`id > last_id`)** rather than counting from Page 1 every time (`OFFSET 850`).
 
-### 4. Internal Working
+### 4. Failure Scenarios
+- **Long-Running Single Transaction:** Updating 5M rows in one transaction holds locks for minutes and bloats the DB Write-Ahead Log (WAL). Commit in batches of 500–5,000 rows.
+
+---
+
+## 4. Checkpointing, Idempotency & Crash Recovery
+
+### 1. What
+- **Idempotency:** Running the same operation $N$ times yields the exact same DB state as running it once (`INSERT ... ON CONFLICT DO UPDATE/NOTHING`).
+- **Checkpointing:** Storing the last committed `cursor_id` / `offset` atomically with the target write so a crashed job resumes cleanly.
+
+### 2. Internal Working
 ```mermaid
 flowchart TD
-    Start["Read Checkpoint (last_id)"] --> Fetch["Fetch Next Batch (id > last_id LIMIT 500)"]
-    Fetch --> Empty{"Empty?"}
-    Empty -->|Yes| Done["Job Complete"]
-    Empty -->|No| Tx["BEGIN TX: Upsert Rows (Idempotent) + Update Checkpoint"]
-    Tx --> Commit["COMMIT"]
-    Commit --> Fetch
+    ReadCP["1. Read last_id from checkpoint table"] --> Batch["2. Fetch batch: WHERE id > last_id ORDER BY id LIMIT 1000"]
+    Batch --> Empty{"Rows == 0?"}
+    Empty -->|Yes| Done["Complete"]
+    Empty -->|No| Atomic["3. BEGIN TX: Upsert target rows + Update checkpoint(last_id)"]
+    Atomic --> Commit["4. COMMIT"]
+    Commit --> Batch
 ```
 
-### 5. Interview + Exercise
+### 3. Interview + Exercise
 <details>
-<summary><b>Interview Q:</b> How do you make an ETL pipeline both resumable and idempotent?</summary>
+<summary><b>Interview Q:</b> What is the Transactional Outbox Pattern, and why is it used?</summary>
 
-1. Use **deterministic primary/idempotency keys** with `INSERT ... ON CONFLICT DO UPDATE/NOTHING` (Upsert).
-2. Update the **checkpoint table inside the same DB transaction** as the batch write so they commit atomically.
+If your service writes to Postgres AND publishes an event to Kafka, the DB commit could succeed while Kafka fails (or vice versa). With the **Outbox Pattern**, you insert the event into an `outbox` table **inside the same DB transaction**, and a separate relay/CDC worker (Debezium) reliably publishes it to Kafka.
 
 </details>
 
-Run the hands-on SQLite transaction, batching, checkpointing, and idempotency simulations in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/Python/03_Database_Engineering/practice.ipynb).
+Run the interactive **Connection Pool**, **Rollback**, and **Idempotent Checkpoint** simulations in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/DSA-Practice/Python/03_Database_Engineering/practice.ipynb).

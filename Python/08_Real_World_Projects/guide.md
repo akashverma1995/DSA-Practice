@@ -1,62 +1,63 @@
-# Module 8 — Real-World Projects
+# Module 8 — Real-World Capstone Projects (Deep Dive)
 
-> **Projects:** Multi-Database ETL Pipeline, Resilient FastAPI-Style Service, Large-Scale Background Processing System.
-
-This module ties together **all 7 previous modules** into 3 production-grade capstone blueprints that you can run and extend in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/Python/08_Real_World_Projects/practice.ipynb).
+> **Projects:** Multi-Database ETL Pipeline, Resilient FastAPI Service, Large-Scale Background Processing System.
 
 ---
 
-## Project 1: Resumable, Idempotent Multi-Database ETL Pipeline
+## Project 1: Multi-Database Resumable ETL Pipeline
 
-### Architecture
+### 1. Architecture
 ```mermaid
 flowchart LR
-    Src[("Source DB (SQLite A)")] -->|"Batch Cursor (size=100)"| Trans["Transform + Validate"]
-    Trans -->|"Upsert (Idempotent) + Save Checkpoint"| Dst[("Target DB (SQLite B)")]
-    Trans -->|"Bad Records"| DLQ["Dead Letter Queue (DLQ)"]
+    Src[("Source DB")] -->|"Keyset Batch (id > last_id LIMIT 500)"| Gen["Generator Stream (O(1) RAM)"]
+    Gen -->|"Validate + Retry"| Trans["Transform"]
+    Trans -->|"Valid Rows"| Dst[("Target DB: Idempotent Upsert + Checkpoint")]
+    Trans -->|"Poison-Pill Rows"| DLQ[("Dead Letter Queue")]
 ```
 
-### Concepts Combined
-- **Module 1:** Generator-based batch streaming ($O(1)$ memory).
-- **Module 2:** Custom `TransientError` + exponential backoff retry + DLQ for poison-pill rows.
-- **Module 3:** Atomic transactions, idempotent `ON CONFLICT DO UPDATE`, and checkpoint recovery.
-- **Module 6:** Structured JSON logging per batch.
+### 2. Production Checklist
+- **Memory:** Keyset pagination + generator streaming (never `fetchall()`).
+- **Fault Tolerance:** Transient DB errors retried with exponential backoff + full jitter; malformed rows routed to **DLQ** so one bad row doesn't stall 10M good rows.
+- **Recovery & Idempotency:** `INSERT ... ON CONFLICT DO UPDATE` + updating `etl_checkpoint` inside the **same atomic transaction**.
 
 ---
 
-## Project 2: Resilient API Service (Rate Limiter + Circuit Breaker + DI + Health Check)
+## Project 2: Resilient FastAPI Service
 
-### Architecture
+### 1. Architecture
 ```mermaid
 flowchart LR
-    Req["Client Request"] --> RL["Token Bucket Rate Limiter (429)"]
-    RL --> MW["Logging & Timing Middleware"]
-    MW --> CB["Circuit Breaker (CLOSED/OPEN/HALF_OPEN)"]
-    CB --> Handler["Route Handler + Retry"]
+    Client["Client"] --> RL["Rate Limiter (429)"]
+    RL --> MW["Correlation ID + Timing Middleware"]
+    MW --> CB["Circuit Breaker"]
+    CB -->|"CLOSED / HALF_OPEN"| Route["Route + Depends(get_db) + Timeout"]
+    CB -->|"OPEN"| Fallback["Fast Fallback / 503"]
 ```
 
-### Concepts Combined
-- **Module 2:** Circuit breaker + retry with jitter.
-- **Module 4:** Middleware, dependency injection, rate limiting.
-- **Module 6:** Liveness/readiness health checks + structured logs.
+### 2. Production Checklist
+- **Lifespan:** Create DB pool + `httpx.AsyncClient` once at startup; close cleanly on `SIGTERM`.
+- **Probes:** `/health/live` (process only) and `/health/ready` (DB + Redis).
+- **Observability:** `contextvars` JSON logs with `request_id` + Prometheus latency histogram.
 
 ---
 
-## Project 3: Large-Scale Background Processing System (Async Workers + Semaphore + Graceful Shutdown)
+## Project 3: Large-Scale Background Processing System
 
-### Architecture
+### 1. Architecture
 ```mermaid
 flowchart LR
-    Prod["Producers"] -->|"Bounded Queue (Backpressure)"| Q["asyncio.Queue(maxsize=20)"]
-    Q --> W1["Worker 1"]
-    Q --> W2["Worker 2"]
-    Q --> W3["Worker 3"]
-    W1 & W2 & W3 -->|"Sentinel None"| Shutdown["Graceful Drain & Metrics Summary"]
+    API["API / Producers"] -->|"Bounded Queue (Backpressure)"| Q["Queue / Broker"]
+    Q --> W1["Async Worker 1"]
+    Q --> W2["Async Worker 2"]
+    Q --> W3["Async Worker N"]
+    W1 & W2 & W3 -->|"Idempotency Key Check"| DB[("DB")]
+    W1 & W2 & W3 -->|"SIGTERM -> Drain -> Exit"| Drain["Graceful Shutdown"]
 ```
 
-### Concepts Combined
-- **Module 5:** `asyncio.Queue`, bounded concurrency, producer-consumer backpressure.
-- **Module 2:** Graceful shutdown draining in-flight jobs before exit.
-- **Module 7:** Latency & throughput benchmarking.
+### 2. Production Checklist
+- **Backpressure:** Bounded queue (`maxsize`) + `asyncio.Semaphore(N)` so workers don't OOM or DDoS downstream DBs.
+- **Graceful Shutdown:** Stop accepting new jobs, push `None` sentinels, `await queue.join()`, and flush metrics.
 
-Open [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/Python/08_Real_World_Projects/practice.ipynb) to run all 3 end-to-end systems!
+---
+
+Run the working end-to-end implementations of **Project 1 (Resumable ETL + DLQ)** and **Project 3 (Async Worker Pool + Graceful Drain)** in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/DSA-Practice/Python/08_Real_World_Projects/practice.ipynb)!

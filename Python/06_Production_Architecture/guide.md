@@ -1,79 +1,67 @@
-# Module 6 — Production Architecture
+# Module 6 — Production Architecture (Deep Dive)
 
 > **Topics:** Structured Logging, Monitoring, Tracing, Docker, Configuration, Health Checks, CI/CD.
 
 ---
 
-## Concept 1: Structured Logging, Monitoring & Distributed Tracing
+## 1. Observability: Structured Logging, Metrics & Tracing
 
 ### 1. What
-- **Structured Logging:** Emitting machine-parseable JSON logs with `timestamp`, `level`, `request_id`, and context instead of plain `print()`.
-- **Monitoring (Metrics):** Aggregated numbers over time (RED metrics: **R**ate, **E**rrors, **D**uration P50/P95/P99).
-- **Tracing:** Tracking a single request across multiple services via a `trace_id` / `correlation_id`.
+The **Three Pillars of Observability**:
+1. **Structured Logs (JSON):** Event records with `timestamp`, `level`, `request_id`, `user_id`, `latency_ms`.
+2. **Metrics (Prometheus):** Numeric time-series (**RED**: Rate, Errors, Duration; **USE**: Utilization, Saturation, Errors).
+3. **Distributed Tracing (OpenTelemetry):** End-to-end waterfall of spans across services via `traceparent` HTTP headers.
 
 ### 2. Why
-When production breaks at 3 AM, `print("error happened")` is useless. Structured JSON logs + `trace_id` let you filter all logs for one failing user request in seconds.
+When P99 latency spikes from 40ms to 4,000ms, metrics tell you *when* it happened, traces tell you *which microservice/SQL query* was slow, and logs tell you *why* it failed.
 
-### 3. Analogy
-- **Metrics:** A car's dashboard (speed, RPM, engine temp).
-- **Logs:** A flight's black-box event recorder.
-- **Tracing:** A package tracking number showing every warehouse scan from pickup to delivery.
-
-### 4. Internal Working
-Use `contextvars.ContextVar` in Python to attach `request_id` automatically to every log line across `async` tasks without passing `request_id` into every function signature!
-
-### 5. Failure Scenarios
-- **Logging Sensitive Data (PII):** Printing passwords, JWT tokens, or credit cards into logs creates severe security/compliance incidents.
-- **High-Cardinality Metric Labels:** Putting `user_id` as a Prometheus label explodes time-series memory and crashes your monitoring server.
-
----
-
-## Concept 2: Configuration (12-Factor App) & Health Checks
-
-### 1. What
-- **Configuration:** Loading secrets and environment settings from **environment variables** (validated at startup via Pydantic `BaseSettings`), never hardcoded in Git.
-- **Health Checks:**
-  - **Liveness (`/health/live`):** Is the process alive (not deadlocked)?
-  - **Readiness (`/health/ready`):** Can it serve traffic (DB + Redis reachable)?
-
-### 2. Why
-Allows the exact same Docker image to run in `dev`, `staging`, and `prod`, and lets Kubernetes avoid routing traffic to pods whose DB connection isn't ready yet.
-
-### 3. Analogy
-- **Liveness:** "Are you awake?"
-- **Readiness:** "Do you have your tools and are you ready to take customers?"
+### 3. Internal Working (`contextvars`)
+```mermaid
+flowchart LR
+    Req["HTTP Request (X-Request-ID: abc)"] --> CV["ContextVar.set('abc')"]
+    CV --> Log1["JSON Log 1: {req_id: abc, msg: 'start'}"]
+    CV --> Async["await db.query()"]
+    Async --> Log2["JSON Log 2: {req_id: abc, msg: 'done'}"]
+```
+Python's `contextvars.ContextVar` is **async-task-safe** (unlike `threading.local()`), so concurrent coroutines never bleed `request_id`s into each other's logs!
 
 ### 4. Failure Scenarios
-- **Checking Downstream APIs in `/health/live`:** If Stripe goes down, your liveness probe fails $\to$ Kubernetes restarts all your pods in a crash loop! Only check local process health in `/health/live`.
+- **PII / Secret Leakage:** Logging raw request headers or payloads dumps `Authorization: Bearer ...` or passwords into Datadog/ELK. Always redact sensitive keys!
+- **High-Cardinality Metric Labels:** Never put `user_id`, `email`, or `request_id` in Prometheus labels (explodes time-series RAM). Keep those in logs/traces only.
 
 ---
 
-## Concept 3: Docker & CI/CD
+## 2. Configuration Management & Health Checks
 
 ### 1. What
-- **Docker:** Packaging app + exact Python version + dependencies into a reproducible container image (multi-stage builds, non-root user).
-- **CI/CD:** Automated pipeline: `lint (ruff)` $\to$ `typecheck (mypy)` $\to$ `test (pytest)` $\to$ `build image` $\to$ `deploy`.
+- **12-Factor Config:** Store config in environment variables, validate **at startup** (fail fast if `DATABASE_URL` is missing).
+- **Kubernetes Probes:**
+  - **Liveness (`/health/live`):** Is the event loop / process alive? (No external DB checks!)
+  - **Readiness (`/health/ready`):** Are DB, Redis, and pools ready to serve traffic?
+  - **Startup (`/health/startup`):** Has heavy initialization (ML model load) finished?
 
-### 2. Why
-Eliminates *"works on my machine"* and catches regressions before code ever reaches production.
+### 2. Failure Scenarios
+- **Checking Postgres in `/health/live`:** If Postgres has a 10s hiccup, Kubernetes kills and restarts all your API pods simultaneously, turning a blip into a total outage!
 
-### 3. Production Dockerfile Pattern
-```dockerfile
-FROM python:3.12-slim AS base
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
-RUN useradd -m appuser && USER appuser
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
-```
+---
 
-### 4. Interview + Exercise
+## 3. Docker & CI/CD
+
+### 1. What
+- **Docker Best Practices:**
+  1. Multi-stage build (`builder` installs wheels $\to$ `runtime` copies only site-packages + app).
+  2. Put `COPY requirements.txt` + `pip install` **before** `COPY . .` for layer caching.
+  3. Run as **non-root user** (`USER appuser`).
+  4. Use **exec form** `CMD ["uvicorn", ...]` so `uvicorn` is PID 1 and receives `SIGTERM` directly (shell form `CMD uvicorn ...` wraps it in `/bin/sh -c` which swallows `SIGTERM`!).
+- **CI/CD Pipeline:**
+  `ruff check` (lint) $\to$ `mypy` (types) $\to$ `pytest --cov` (tests) $\to$ `docker build` $\to$ `trivy` (vuln scan) $\to$ Canary/Rolling deploy.
+
+### 2. Interview + Exercise
 <details>
-<summary><b>Interview Q:</b> Why should you put <code>COPY requirements.txt</code> and <code>pip install</code> before <code>COPY . .</code> in a Dockerfile?</summary>
+<summary><b>Interview Q:</b> Why must Docker <code>CMD</code> use JSON exec form <code>["python", "app.py"]</code> instead of shell form <code>python app.py</code>?</summary>
 
-Docker caches layers sequentially. Putting dependency installation before copying application source code ensures `pip install` is cached whenever only `.py` files change, making CI builds 10x faster.
+Shell form runs `/bin/sh -c "python app.py"`, making `sh` PID 1. When Kubernetes sends `SIGTERM`, `sh` often does not forward it to Python, causing graceful shutdown to fail and forcing a hard `SIGKILL` after 30s.
 
 </details>
 
-Run the **JSON Structured Logger with `contextvars`**, **Startup Config Validator**, and **Liveness/Readiness Health Checker** in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/Python/06_Production_Architecture/practice.ipynb).
+Run the **`contextvars` JSON Logger** and **Readiness Health Checker** in [practice.ipynb](file:///d:/Akash-Data/DSA/NEW%20DSA/DSA/Practice/DSA-Practice/Python/06_Production_Architecture/practice.ipynb).
